@@ -4,7 +4,7 @@
 
 **Track:** Long Tail Hackathon — AI Agents with CoinGecko Data (Superteam Earn × CoinGecko API, Solana)
 **Build window:** 1–15 Des 2026 · **Hasil:** 22 Des 2026
-**Live demo:** _(diisi setelah deploy Vercel — URL demo untuk juri)_
+**Live demo:** https://long-tail-due-diligence-agent.vercel.app
 **Video demo (≤3 menit):** _(diisi setelah rekam)_
 
 ## Konsep
@@ -35,6 +35,7 @@ Mode Demo vs Pro diatur `COINGECKO_API_TYPE` di `.env`. Tanpa key, aplikasi paks
 - Input: alamat mint SPL token Solana (base58, 32–44 karakter, divalidasi di `src/lib/validate.ts`).
 - Data DEX Solana (Raydium, Orca, PumpSwap, dll.) lewat GeckoTerminal / CoinGecko Onchain — pool, likuiditas, reserve, volume.
 - Benchmark SOL sebagai pembanding pergerakan pasar.
+- **Otoritas mint/freeze diverifikasi langsung on-chain** lewat Solana RPC publik (`getAccountInfo`, `jsonParsed`, tanpa key — `src/lib/solana.ts`): CoinGecko `/info` terbukti stale/salah untuk beberapa token (2 Des 2026: SOL, BONK, POPCAT, BECKY, BABY dilaporkan "mint/freeze masih aktif" padahal on-chain sudah dicabut — diverifikasi di 2 RPC independen). RPC adalah ground truth; CoinGecko hanya fallback bila RPC tidak bisa dihubungi. Gagal RPC tidak menggagalkan analisis.
 - Tidak ada wallet connect, tidak ada transaksi, tidak ada signing di v1. Itu sengaja: ini alat baca data, bukan alat trading.
 
 ## How the verdict works
@@ -48,11 +49,13 @@ Total 100 poin — **Security 35 / Liquidity 25 / Holders 20 / Activity 20**. De
 | Holders (20) | Top 10 % supply 10 · holder count + tren 6 · konsentrasi top holder 4 |
 | Activity (20) | Volume & txns 24h 8 · volatilitas 7 hari 7 · konsistensi candle 5 |
 
-**Verdict:** SAFE 70–100 tanpa red flag · CAUTION 45–69 atau 1 red flag non-kritis · AVOID &lt;45 atau red flag kritis. **Red flag kritis mengalahkan skor:** `is_honeypot = yes`; mint + freeze masih aktif + likuiditas &lt;$10rb; top 10 &gt;70% + likuiditas rendah; pool &lt;24 jam + locked 0%.
+**Verdict:** SAFE 70–100 tanpa red flag · CAUTION 45–69 atau 1 red flag non-kritis · AVOID &lt;45 atau red flag kritis. **Red flag kritis mengalahkan skor:** `is_honeypot = yes`; mint + freeze masih aktif + likuiditas &lt;$10rb; top 10 &gt;70% + likuiditas rendah; pool &lt;24 jam + locked 0%; pool tertua &lt;24 jam + likuiditas &lt;$10rb.
 
-**Aturan jujur:** `is_honeypot = "unknown"` → 0 poin + label "belum terverifikasi", BUKAN dianggap aman. Data yang tidak tersedia (endpoint Analyst di mode Demo) diberi setengah poin check + status "unknown" dan dicatat di UI sebagai degrade — kecuali honeypot unknown yang tetap 0. Token tanpa data CoinGecko sama sekali → verdict `INSUFFICIENT_DATA`, bukan error.
+**Aturan jujur:** `is_honeypot = "unknown"` → 0 poin + label "belum terverifikasi", BUKAN dianggap aman — kecuali token memenuhi bukti established (lihat bawah), yang mendapat setengah poin. Data yang tidak tersedia (endpoint Analyst di mode Demo) diberi setengah poin check + status "unknown" dan dicatat di UI sebagai degrade. Token tanpa data CoinGecko sama sekali → verdict `INSUFFICIENT_DATA`, bukan error.
 
-**Kalibrasi:** rubrik diuji ke token yang hasilnya sudah diketahui (SOL, USDC, BONK harus SAFE/CAUTION atas). Lihat `tests/scoring.test.ts` dan `BUILD-NOTES.md`.
+**Bukti established (v3, terukur — tanpa hardcode nama token):** `gt_verified = true` + GT Score ≥75 + ukuran (max market cap/FDV) ≥$500jt + volume 24h ≥$100jt + holder ≥100rb + likuiditas ≥$100jt. Token established mendapat: setengah poin untuk check mint/freeze yang otoritasnya aktif (otoritas aktifnya dikenal pasar, bukan disembunyikan), setengah poin honeypot unknown, dan +1 poin untuk check "unknown" lain (data Analyst memang tidak tersedia di plan Demo). Token yang tidak memenuhi SEMUA gerbang tidak mendapat apa-apa dari jalur ini. **Umur pool diukur dari pool tertua**, bukan pool terbesar (pool terbesar bisa baru berumur 1 jam). Bobot pilar dan ambang verdict tidak berubah sejak v1.
+
+**Kalibrasi (v3, live 2 Des 2026, Demo key):** SOL SAFE ~74, USDC SAFE ~70, BONK CAUTION ~58 (naik dari 43 karena RPC membuktikan mint/freeze-nya memang dicabut — CoinGecko salah; tetap jauh dari SAFE karena honeypot unknown, top 10 40,6%, likuiditas $217rb), POPCAT CAUTION ~64, token pump.fun <24 jam AVOID, token low-liq <$5rb AVOID. Lihat `tests/scoring.test.ts` dan `BUILD-NOTES.md`.
 
 **"Why did it move?"** (`src/lib/explain.ts` + `POST /api/explain` + kartu `WhyMovedCard` di halaman verdict): membandingkan snapshot sebelum vs sesudah dari data yang SUDAH diambil — volume, likuiditas, holder, dan SOL sebagai benchmark. Output 3–5 bullet dengan angka + sumber + confidence. Bila tidak ada data yang menjelaskan gerakan, tulis itu apa adanya ("tidak dapat ditentukan"). Tidak pernah mengarang berita/tweet/alasan eksternal. LLM (Gemini, opsional) hanya merangkai kalimat dari bullet yang ada. Jendela pergerakan: 1 jam bila data h1 tersedia, fallback ke 24 jam bila tidak (terverifikasi: `/simple/price` tidak mengembalikan perubahan 1 jam, dan `price_change h1` sering null di mode Demo). Tanpa `before` dari client, harga awal jendela direkonstruksi dari `price_change` CoinGecko; likuiditas & holder awal jendela dinyatakan tidak tersedia, bukan ditebak.
 
@@ -85,7 +88,7 @@ Data by [CoinGecko API](https://www.coingecko.com/en/api) — atribusi ditampilk
 
 ## Limitations (jujur)
 
-- Data holder/security berstatus **Beta** di CoinGecko; `is_honeypot` bisa `"unknown"`.
+- Data holder/security berstatus **Beta** di CoinGecko; `is_honeypot` bisa `"unknown"`, dan `mint_authority`/`freeze_authority` di `/info` terbukti bisa stale (lihat "How Solana is used" — otoritas kini diverifikasi on-chain via RPC).
 - Metadata token (nama, deskripsi, sosial) tidak tervalidasi kecuali `gt_verified: true` — jangan jadikan deskripsi sebagai fakta.
 - Verdict adalah skor risiko berbasis data pasar + metadata onchain, **bukan saran investasi dan bukan audit smart contract formal**.
 - Mode Demo: OHLCV, top holders, dan holders chart tidak tersedia (butuh Analyst) — bagian itu degrade dengan label jelas.

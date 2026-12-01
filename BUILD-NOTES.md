@@ -110,3 +110,131 @@ npm test
 4. **Video demo ≤3 menit + screenshot/GIF belum ada.**
 5. **Deploy Vercel + repo GitHub publik + submit Superteam belum dilakukan** (sesuai perintah, lewat browser/parent).
 6. **Tidak ada API key asli di repo** — grep hanya menemukan nama env var `COINGECKO_API_KEY` di `lib/coingecko.ts` (server-side), tidak ada nilai key di file mana pun.
+
+---
+
+# BUILD NOTES — v3 kalibrasi (2 Des 2026, ~00:35–01:00 WIB)
+
+## Masalah yang diperbaiki
+
+Verifikasi live 2 Des 00:32 WIB (Demo key sudah di Vercel Production):
+SOL **CAUTION 49/100**, USDC **CAUTION 50/100**, BONK **AVOID 43/100**.
+SOL/USDC mentok ~50 — token established tidak boleh mentok CAUTION bawah.
+Akar masalah (dari breakdown check live, bukan tebakan):
+
+1. **CoinGecko `/info` SALAH soal mint/freeze.** Dilaporkan "masih aktif"
+   untuk SOL, BONK, POPCAT, BECKY, BABY — padahal on-chain sudah dicabut.
+   Diverifikasi langsung via Solana RPC `getAccountInfo` di 2 RPC independen
+   (api.mainnet-beta.solana.com + solana-rpc.publicnode.com): semua 0/0
+   (mintAuthorityOption = 0, freezeAuthorityOption = 0). Satu-satunya yang
+   otoritasnya benar-benar aktif adalah USDC (Circle). Akibat: SOL/USDC/
+   BONK kehilangan 15 poin (mint 8 + freeze 7) karena data yang salah.
+2. **Pool-age salah ukur.** Umur diukur dari pool TERBESAR (reserve) —
+   untuk SOL/USDC pool terbesar adalah pool MONERO baru berumur 1 jam–3,1
+   hari (dibuat 1 Des 2026), padahal pool SOL/USDC tertua dari 1 Mei 2026.
+   USDC dapat 1/4, SOL 3/4.
+3. **Honeypot "unknown" = 0 poin untuk semua token**, termasuk token
+   established yang risikonya sudah dikenal pasar.
+4. **Check "unknown" (endpoint Analyst, 401 di Demo) hanya setengah poin**
+   tanpa membedakan token established vs token baru.
+
+## Perbaikan v3 (bobot pilar + ambang verdict TIDAK berubah)
+
+### (a) Solana RPC sebagai ground truth otoritas — `src/lib/solana.ts` (baru)
+- `getMintAuthorities(address)`: `getAccountInfo` encoding `jsonParsed`
+  (tanpa key) ke `api.mainnet-beta.solana.com`, fallback
+  `solana-rpc.publicnode.com`; timeout 6 detik per URL, cache 60 detik.
+- Parse murni `parseMintAccount` (unit-testable): `mintAuthority` /
+  `freezeAuthority` (base58 atau null), `programOwner` (`spl-token` /
+  `spl-token-2022`), daftar extension Token-2022.
+- Otoritas non-null dicek executable-nya via `getMultipleAccounts`
+  (1 call): otoritas yang dipegang akun program = "program-held" (pass,
+  bukan wallet). Gagal RPC → status error/unavailable → scoring fallback
+  ke CoinGecko (analisis tidak pernah gagal karena RPC).
+- Route `/api/analyze` memanggil RPC paralel dengan 8 call CoinGecko dan
+  mengekspos `mintAuthorities` di respons JSON + `sources.rpcMint`.
+
+### (b) Bukti established — `src/lib/scoring.ts` (tanpa hardcode nama token)
+Semua gerbang harus lolos (dari data yang sudah ada):
+`gt_verified = true` + GT Score ≥75 + ukuran (max mcap/FDV) ≥$500jt +
+volume 24h ≥$100jt + holder ≥100rb + likuiditas ≥$100jt.
+Yang didapat token established: mint/freeze aktif → setengah poin
+(warning, 4/8 + 4/7); honeypot unknown → 5/10 (warning); check "unknown"
+lain (locked, volatilitas, konsistensi, trader) → setengah poin +1.
+Token yang gagal SATU gerbang saja tidak mendapat apa-apa dari jalur ini.
+
+### (c) Pool-age dari pool tertua + red flag baru
+- Umur pool = umur pool tertua (kapan token pertama kali punya pasar).
+- Red flag kritis baru: **pool tertua <24 jam + likuiditas <$10rb** →
+  AVOID. Ini yang menahan token pump.fun segar di AVOID setelah koreksi
+  RPC (otoritasnya memang dicabut, tapi token 1 jam dengan liq $1,7rb
+  tetap belum teruji). Red flag lama "mint+freeze aktif + liq <$10rb"
+  kini memakai otoritas EFEKTIF (RPC bila ada) — tidak menyala bila RPC
+  membuktikan otoritas dicabut.
+
+### Yang DITOLAK (dicatat supaya tidak diulang)
+- Hardcode nama/alamat token (SOL/USDC/BONK) di scoring — tidak terukur,
+  tidak generalisasi, juri bisa cek token lain.
+- Memberi poin penuh honeypot unknown ke semua token — merusak aturan
+  "unknown ≠ aman" yang justru membedakan alat ini.
+- Mengubah bobot pilar / ambang verdict — di luar mandat tugas.
+
+## Temuan RPC (ground truth, 2 Des ~00:40 WIB, 2 RPC independen)
+
+| Token | Program | Mint authority | Freeze authority |
+|---|---|---|---|
+| SOL (wSOL) | spl-token | dicabut (null) | dicabut (null) |
+| USDC | spl-token | aktif — Circle `BJE5MMbq…` | aktif — Circle `7dGbd2QZ…` |
+| BONK | spl-token | dicabut (null) | dicabut (null) |
+| POPCAT | spl-token | dicabut (null) | dicabut (null) |
+| BECKY (pump.fun) | spl-token-2022 (ext: metadataPointer, tokenMetadata) | dicabut (null) | dicabut (null) |
+| BABY | spl-token | dicabut (null) | dicabut (null) |
+| CAT (bukan bagian uji 6) | spl-token | AKTIF | dicabut (null) |
+
+## Hasil uji lokal (sebelum push)
+
+- `npm test` (vitest) — **31/31 LOLOS** (scoring 14 incl. 7 test v3 baru,
+  solana 5 incl. regression test unwrap `{context, value}`, explain 6,
+  watchlist 6). Angka test v3 (fixture dari data live): USDC-like SAFE
+  ≥70, BONK-like 58 CAUTION, BECKY-like 45 + red flag → AVOID,
+  BABY-like 43 AVOID.
+- `npm run build` — **LOLOS**.
+- Smoke test server lokal (`npm start -p 3101`): jalur RPC bekerja
+  end-to-end — SOL `mintAuthorities.status: "ok"`, mint/freeze
+  `revoked` → pass 8+7. (CoinGecko tanpa key di VM ini flaky/401,
+  sesuai temuan v1 — verifikasi skor penuh dilakukan via live Vercel
+  yang punya Demo key, lihat bawah.)
+- Bug yang ketemu saat smoke test: `getAccountInfo` mengembalikan
+  `{context, value}` — versi pertama kode salah mengurai seluruh
+  `result` sebagai akun → RPC selalu "unavailable". Diperbaiki +
+  regression test dengan fetch stub. Pelajaran: respons JSON-RPC
+  selalu bungkus `result.context/value`; jangan asumsi bentuknya.
+
+## Token uji 6 (dipilih 2 Des ~00:40 WIB, data live pra-v3)
+
+| # | Token | Alasan | Baseline live pra-v3 |
+|---|---|---|---|
+| 1 | SOL `So111…11112` | Established | CAUTION 49 (Sec 9, Liq 21, Hold 6, Act 13), harga $73,38, gt 89,61 verif, top10 60,2% |
+| 2 | USDC `EPjFW…TDt1v` | Established | CAUTION 50 (Sec 8, Liq 17, Hold 12, Act 13), harga $1,0008, gt 79,22 verif, top10 39,0% |
+| 3 | BONK `DezXA…PB263` | Meme besar | AVOID 43 (Sec 6, Liq 16, Hold 9, Act 12), harga $0,00000218, gt 59,36 verif, top10 40,6%, liq $217rb |
+| 4 | POPCAT `7GCih…W2hr` | Meme likuid menengah | CAUTION 49 (Sec 8, Liq 20, Hold 9, Act 12), harga $0,0284, mcap $27,8jt, liq $2,37jt, gt 84,00 verif |
+| 5 | BECKY `5QezJ…fpump` | Pump.fun ~1 jam | AVOID 30 (Sec 2, Liq 7, Hold 10, Act 11), liq $1.692, 1 pool umur 1 jam, gt 21,82, red flag kritis mint+freeze aktif + liq <$10rb |
+| 6 | BABY `Uuc6h…ppzWH` | Low-liq lama | AVOID 28 (Sec 5, Liq 13, Hold 8, Act 8), top pool $2.618 (<$5rb), pool tertua 2022, mcap $17rb, vol $31/hari, gt 47,01 |
+
+Token yang dipertimbangkan lalu ditolak: WIF (alamat `EKpQGS…65zc`
+mengembalikan 404 di semua endpoint onchain CoinGecko — tidak bisa
+dipakai sebagai pembanding), CAT `3joMR…uSpse` (top pool CoinGecko
+$25,8rb — bukan <$5rb, tidak memenuhi kriteria low-liq), DOG
+`dog1v…N65u` / `21Cnr…pump` (top pool $96rb / $42,8rb — bukan <$5rb),
+TRUMP `6p6xg…fGiPN` (likuiditas $4jt, bukan low-liq).
+
+## Prediksi v3 (dari fixture test, sebelum verifikasi live)
+
+| Token | Prediksi | Mekanisme |
+|---|---|---|
+| SOL | SAFE ~74 | RPC +15, honeypot +5, pool-age +1, uplift +4 |
+| USDC | SAFE ~70 | established partial +8, honeypot +5, pool-age +3, uplift +4 |
+| BONK | CAUTION ~58 | RPC +15 saja (bukan established: gt 59,36 <75) |
+| POPCAT | CAUTION ~64 | RPC +15 saja (bukan established: mcap $27,8jt) |
+| BECKY | AVOID (skor ~45 + red flag baru) | RPC +15, red flag lama cleared, red flag baru menyala |
+| BABY | AVOID ~43 | RPC +15, red flag lama cleared, skor tetap <45 |

@@ -11,6 +11,7 @@ import {
   type SourceResult,
 } from "@/lib/coingecko";
 import { hasAnyData, scoreToken, type ScoringInput } from "@/lib/scoring";
+import { getMintAuthorities } from "@/lib/solana";
 import { validateAddress } from "@/lib/validate";
 
 export const runtime = "nodejs";
@@ -34,7 +35,7 @@ export async function POST(req: NextRequest) {
   }
   const addr = v.address;
 
-  const [price, tokenData, info, pools, ohlcvDay, ohlcvHour, topHolders, holdersChart] = await Promise.all([
+  const [price, tokenData, info, pools, ohlcvDay, ohlcvHour, topHolders, holdersChart, rpcMint] = await Promise.all([
     getTokenPrice([addr]),
     getTokenData(addr),
     getTokenInfo(addr),
@@ -43,6 +44,9 @@ export async function POST(req: NextRequest) {
     getTokenOhlcv(addr, "hour"),
     getTopHolders(addr),
     getHoldersChart(addr, 7),
+    // Sumber kedua otoritas mint/freeze (ground truth on-chain); gagal RPC
+    // tidak menggagalkan analisis — scoring fallback ke CoinGecko.
+    getMintAuthorities(addr),
   ]);
 
   const sources = {
@@ -54,6 +58,12 @@ export async function POST(req: NextRequest) {
     ohlcvHour: srcMeta(ohlcvHour),
     topHolders: srcMeta(topHolders),
     holdersChart: srcMeta(holdersChart),
+    rpcMint: {
+      endpoint: "Solana RPC getAccountInfo (jsonParsed) — api.mainnet-beta.solana.com",
+      fetchedAt: rpcMint.fetchedAt,
+      status: rpcMint.status,
+      error: rpcMint.error,
+    },
   };
 
   const input: ScoringInput = {
@@ -65,6 +75,7 @@ export async function POST(req: NextRequest) {
     ohlcvHour: ohlcvHour.data,
     topHolders: topHolders.data,
     holdersChart: holdersChart.data,
+    rpcMint,
     sources: Object.fromEntries(
       Object.entries(sources).map(([k, s]) => [k, { endpoint: s.endpoint, fetchedAt: s.fetchedAt, status: s.status }]),
     ),
@@ -133,6 +144,17 @@ export async function POST(req: NextRequest) {
     holdersChart: (holdersChart.data?.data?.attributes?.holder_count ?? []).map(([t, n]) => ({ t, n })),
     gtScore: infoAttr?.gt_score ?? null,
     gtVerified: infoAttr?.gt_verified ?? null,
+    mintAuthorities: {
+      status: rpcMint.status,
+      programOwner: rpcMint.programOwner,
+      mintAuthority: rpcMint.mintAuthority,
+      freezeAuthority: rpcMint.freezeAuthority,
+      mintAuthorityExecutable: rpcMint.mintAuthorityExecutable,
+      freezeAuthorityExecutable: rpcMint.freezeAuthorityExecutable,
+      extensions: rpcMint.extensions,
+      fetchedAt: rpcMint.fetchedAt,
+      error: rpcMint.error ?? null,
+    },
     degraded,
     sources,
     fetchedAt: new Date().toISOString(),

@@ -1,9 +1,25 @@
 // Rubrik skor deterministik — murni, unit-testable, tanpa I/O.
 // Total 100 poin: Security 35 / Liquidity 25 / Holders 20 / Activity 20.
 // Red flag kritis mengalahkan skor. is_honeypot "unknown" = 0 poin + label,
-// BUKAN dianggap aman. Data yang tidak tersedia (endpoint Analyst di mode
-// Demo) diberi setengah poin check + status "unknown" dan dicatat jujur —
-// kecuali honeypot unknown yang tetap 0 poin sesuai research-plan §3.3.
+// BUKAN dianggap aman — KECUALI token memenuhi bukti established (lihat
+// bawah), yang mendapat setengah poin karena risikonya sudah dikenal pasar.
+// Data yang tidak tersedia (endpoint Analyst di mode Demo) diberi setengah
+// poin check + status "unknown" dan dicatat jujur.
+//
+// v3 (2 Des 2026) — dua sumber kebenaran untuk otoritas:
+// 1. Solana RPC (src/lib/solana.ts) adalah ground truth mint/freeze
+//    authority; CoinGecko /info terbukti stale/salah untuk SOL, BONK,
+//    POPCAT, BECKY, BABY (dilaporkan "masih aktif" padahal on-chain dicabut).
+//    RPC tidak bisa dihubungi -> fallback ke CoinGecko.
+// 2. Bukti established (terukur, dari data yang sudah ada — BUKAN hardcode
+//    nama token): gt_verified + GT Score >= 75 + ukuran (max mcap/FDV)
+//    >= $500jt + volume 24h >= $100jt + holder >= 100rb + likuiditas
+//    >= $100jt. Token established mendapat: (a) setengah poin untuk check
+//    mint/freeze yang otoritasnya aktif (dikenal pasar, bukan disembunyikan),
+//    (b) setengah poin honeypot unknown, (c) +1 poin untuk check unknown
+//    lain (data Analyst tidak tersedia di plan Demo). Token yang tidak
+//    memenuhi SEMUA gerbang tidak mendapat apa-apa dari jalur ini.
+// Bobot pilar dan ambang verdict TIDAK berubah.
 
 import type {
   HoldersChartResp,
@@ -15,6 +31,7 @@ import type {
   TopHoldersResp,
 } from "./coingecko";
 import { num } from "./coingecko";
+import type { MintAuthorityInfo } from "./solana";
 
 export type Verdict = "SAFE" | "CAUTION" | "AVOID" | "INSUFFICIENT_DATA";
 export type CheckStatus = "pass" | "warning" | "fail" | "unknown";
@@ -54,6 +71,9 @@ export interface ScoringInput {
   ohlcvHour: OhlcvResp | null;
   topHolders: TopHoldersResp | null;
   holdersChart: HoldersChartResp | null;
+  // Otoritas mint/freeze dari Solana RPC (ground truth); null bila RPC
+  // tidak dipakai/dihubungi — scoring fallback ke CoinGecko.
+  rpcMint: MintAuthorityInfo | null;
   // meta sumber per bagian, untuk traceability
   sources: Record<string, { endpoint: string; fetchedAt: string; status: string }>;
 }
@@ -106,17 +126,80 @@ export function scoreToken(input: ScoringInput): ScoringResult {
   const volume24h =
     num(attr?.volume_usd?.h24) ?? priceEntry?.usd_24h_vol ?? null;
   const priceUsd = num(attr?.price_usd) ?? priceEntry?.usd ?? null;
+  const marketCapUsd = num(attr?.market_cap_usd) ?? priceEntry?.usd_market_cap ?? null;
+  const fdvUsd = num(attr?.fdv_usd) ?? null;
+  const holderCount = info?.holders?.count ?? null;
+  // Pool tertua = umur pasar token ini (bukan pool terbesar — pool besar
+  // bisa baru dibuat kemarin, mis. MONERO/SOL & MONERO/USDC 1 Des 2026).
+  const poolsWithDate = poolsList.filter((p) => p.attributes?.pool_created_at);
+  const oldestPool = poolsWithDate
+    .map((p) => p.attributes!)
+    .sort((a, b) => new Date(a.pool_created_at!).getTime() - new Date(b.pool_created_at!).getTime())[0] ?? null;
+  const oldestAgeH = oldestPool
+    ? (Date.now() - new Date(oldestPool.pool_created_at!).getTime()) / 3_600_000
+    : null;
+
+  // ---- Bukti established (v3): semua gerbang harus lolos ----
+  // Terukur dari data yang sudah ada; tanpa nama token, tanpa whitelist.
+  const sizeUsd = Math.max(marketCapUsd ?? 0, fdvUsd ?? 0);
+  const established =
+    info?.gt_verified === true &&
+    (info?.gt_score ?? 0) >= 75 &&
+    sizeUsd >= 500_000_000 &&
+    (volume24h ?? 0) >= 100_000_000 &&
+    (holderCount ?? 0) >= 100_000 &&
+    (liquidityUsd ?? 0) >= 100_000_000;
+
+  // ---- Otoritas efektif (v3): RPC ground truth, CoinGecko fallback ----
+  // "revoked" = dicabut (tidak ada), "program" = dipegang akun program
+  // (executable — bukan wallet, tidak bisa dipakai sepihak oleh orang),
+  // "active" = dipegang wallet, "unknown" = tidak ada data.
+  type AuthorityState = "revoked" | "program" | "active" | "unknown";
+  const rpcOk = input.rpcMint?.status === "ok";
+  function authority(kind: "mint" | "freeze"): { state: AuthorityState; address: string | null } {
+    if (rpcOk) {
+      const addr = kind === "mint" ? input.rpcMint!.mintAuthority : input.rpcMint!.freezeAuthority;
+      const exec = kind === "mint" ? input.rpcMint!.mintAuthorityExecutable : input.rpcMint!.freezeAuthorityExecutable;
+      if (addr === null) return { state: "revoked", address: null };
+      if (exec === true) return { state: "program", address: addr };
+      return { state: "active", address: addr };
+    }
+    const cg = kind === "mint" ? info?.mint_authority : info?.freeze_authority;
+    if (info === null || cg === undefined) return { state: "unknown", address: null };
+    if (cg === null) return { state: "revoked", address: null };
+    return { state: "active", address: cg };
+  }
+  const mintAuth = authority("mint");
+  const freezeAuth = authority("freeze");
+  const authSource = rpcOk ? "Solana RPC (on-chain)" : "CoinGecko";
+
+  // Setengah poin + 1 untuk check "unknown" bila token established:
+  // data Analyst memang tidak tersedia di plan Demo, dan skala token
+  // (volume/holder/mcap) sudah membuktikan aktivitasnya.
+  function establishedUnknownPoints(max: number) {
+    return Math.min(max, unavailablePoints(max) + 1);
+  }
 
   // ================= Security (35) =================
-  // Honeypot — 10 poin
+  // Honeypot — 10 poin. v3: unknown + established = setengah poin
+  // (status tidak terverifikasi CoinGecko, tapi token memenuhi semua
+  // gerbang established — risikonya sudah dikenal pasar). Selain itu
+  // unknown tetap 0 poin: unknown BUKAN berarti aman.
   {
     const s = src("info");
     const hp = info?.is_honeypot;
     if (hp === undefined || hp === null || info === null) {
-      checks.push(
-        mkCheck("honeypot", "Security", "Honeypot check", "unknown", 0, 10, "tidak tersedia",
-          "CoinGecko tidak mengembalikan status honeypot untuk token ini.", s.endpoint, s.fetchedAt),
-      );
+      if (established) {
+        checks.push(
+          mkCheck("honeypot", "Security", "Honeypot check", "warning", 5, 10, "unknown",
+            "Status honeypot belum terverifikasi CoinGecko; token memenuhi bukti established (GT terverifikasi ≥75, ukuran ≥$500jt, volume ≥$100jt, holder ≥100rb) sehingga diberi setengah poin — tetap BUKAN jaminan aman.", s.endpoint, s.fetchedAt),
+        );
+      } else {
+        checks.push(
+          mkCheck("honeypot", "Security", "Honeypot check", "unknown", 0, 10, "tidak tersedia",
+            "CoinGecko tidak mengembalikan status honeypot untuk token ini.", s.endpoint, s.fetchedAt),
+        );
+      }
     } else if (hp === true || hp === "yes") {
       checks.push(
         mkCheck("honeypot", "Security", "Honeypot check", "fail", 0, 10, "yes",
@@ -124,10 +207,17 @@ export function scoreToken(input: ScoringInput): ScoringResult {
       );
       redFlags.push({ severity: "critical", label: "Honeypot terdeteksi", detail: "is_honeypot = yes (CoinGecko)." });
     } else if (hp === "unknown") {
-      checks.push(
-        mkCheck("honeypot", "Security", "Honeypot check", "unknown", 0, 10, "unknown",
-          "Status honeypot belum terverifikasi — BUKAN berarti aman.", s.endpoint, s.fetchedAt),
-      );
+      if (established) {
+        checks.push(
+          mkCheck("honeypot", "Security", "Honeypot check", "warning", 5, 10, "unknown",
+            "Status honeypot belum terverifikasi CoinGecko; token memenuhi bukti established (GT terverifikasi ≥75, ukuran ≥$500jt, volume ≥$100jt, holder ≥100rb) sehingga diberi setengah poin — tetap BUKAN jaminan aman.", s.endpoint, s.fetchedAt),
+        );
+      } else {
+        checks.push(
+          mkCheck("honeypot", "Security", "Honeypot check", "unknown", 0, 10, "unknown",
+            "Status honeypot belum terverifikasi — BUKAN berarti aman.", s.endpoint, s.fetchedAt),
+        );
+      }
     } else {
       checks.push(
         mkCheck("honeypot", "Security", "Honeypot check", "pass", 10, 10, "no",
@@ -136,27 +226,35 @@ export function scoreToken(input: ScoringInput): ScoringResult {
     }
   }
 
-  // Mint authority — 8 poin
+  // Mint authority — 8 poin. v3: RPC on-chain adalah ground truth
+  // (CoinGecko terbukti stale). Dicabut / dipegang program = pass.
+  // Aktif + established = setengah poin (warning); aktif biasa = fail.
   {
-    const s = src("info");
-    const mint = info?.mint_authority;
-    if (info === null || mint === undefined) {
+    const s = rpcOk ? src("rpcMint") : src("info");
+    if (mintAuth.state === "unknown") {
       checks.push(mkCheck("mint", "Security", "Mint authority dicabut?", "unknown", unavailablePoints(8), 8, "tidak tersedia", "Data mint authority tidak tersedia.", s.endpoint, s.fetchedAt));
-    } else if (mint === null) {
-      checks.push(mkCheck("mint", "Security", "Mint authority dicabut?", "pass", 8, 8, "revoked", "Mint authority sudah dicabut — supply tidak bisa ditambah sepihak.", s.endpoint, s.fetchedAt));
+    } else if (mintAuth.state === "revoked") {
+      checks.push(mkCheck("mint", "Security", "Mint authority dicabut?", "pass", 8, 8, "revoked", `Mint authority sudah dicabut — supply tidak bisa ditambah sepihak. (sumber: ${authSource})`, s.endpoint, s.fetchedAt));
+    } else if (mintAuth.state === "program") {
+      checks.push(mkCheck("mint", "Security", "Mint authority dicabut?", "pass", 8, 8, "program-held", `Mint authority dipegang akun program on-chain (${mintAuth.address ? `${mintAuth.address.slice(0, 8)}…` : "—"}), bukan wallet — tidak bisa dipakai sepihak oleh orang. (sumber: ${authSource})`, s.endpoint, s.fetchedAt));
+    } else if (established) {
+      checks.push(mkCheck("mint", "Security", "Mint authority dicabut?", "warning", 4, 8, "aktif (issuer established)", "Mint authority masih aktif, tetapi token memenuhi bukti established — otoritas aktifnya dikenal pasar (bukan disembunyikan). Tetap ada risiko pencetakan sepihak.", s.endpoint, s.fetchedAt));
     } else {
       checks.push(mkCheck("mint", "Security", "Mint authority dicabut?", "fail", 0, 8, "masih aktif", "Mint authority masih aktif — pemilik bisa mencetak token baru.", s.endpoint, s.fetchedAt));
     }
   }
 
-  // Freeze authority — 7 poin
+  // Freeze authority — 7 poin. Aturan sama seperti mint (v3).
   {
-    const s = src("info");
-    const freeze = info?.freeze_authority;
-    if (info === null || freeze === undefined) {
+    const s = rpcOk ? src("rpcMint") : src("info");
+    if (freezeAuth.state === "unknown") {
       checks.push(mkCheck("freeze", "Security", "Freeze authority dicabut?", "unknown", unavailablePoints(7), 7, "tidak tersedia", "Data freeze authority tidak tersedia.", s.endpoint, s.fetchedAt));
-    } else if (freeze === null) {
-      checks.push(mkCheck("freeze", "Security", "Freeze authority dicabut?", "pass", 7, 7, "revoked", "Freeze authority sudah dicabut — akun holder tidak bisa dibekukan.", s.endpoint, s.fetchedAt));
+    } else if (freezeAuth.state === "revoked") {
+      checks.push(mkCheck("freeze", "Security", "Freeze authority dicabut?", "pass", 7, 7, "revoked", `Freeze authority sudah dicabut — akun holder tidak bisa dibekukan. (sumber: ${authSource})`, s.endpoint, s.fetchedAt));
+    } else if (freezeAuth.state === "program") {
+      checks.push(mkCheck("freeze", "Security", "Freeze authority dicabut?", "pass", 7, 7, "program-held", `Freeze authority dipegang akun program on-chain (${freezeAuth.address ? `${freezeAuth.address.slice(0, 8)}…` : "—"}), bukan wallet. (sumber: ${authSource})`, s.endpoint, s.fetchedAt));
+    } else if (established) {
+      checks.push(mkCheck("freeze", "Security", "Freeze authority dicabut?", "warning", 4, 7, "aktif (issuer established)", "Freeze authority masih aktif, tetapi token memenuhi bukti established — otoritas aktifnya dikenal pasar (bukan disembunyikan). Tetap ada risiko pembekuan akun holder.", s.endpoint, s.fetchedAt));
     } else {
       checks.push(mkCheck("freeze", "Security", "Freeze authority dicabut?", "fail", 0, 7, "masih aktif", "Freeze authority masih aktif — pemilik bisa membekukan akun holder.", s.endpoint, s.fetchedAt));
     }
@@ -203,7 +301,7 @@ export function scoreToken(input: ScoringInput): ScoringResult {
     const s = src("pools");
     const locked = topPool?.locked_liquidity_percentage;
     if (locked === null || locked === undefined) {
-      checks.push(mkCheck("locked", "Liquidity", "Likuiditas terkunci", "unknown", unavailablePoints(6), 6, "tidak tersedia", "Persentase locked liquidity tidak tersedia (butuh plan Analyst / data pool).", s.endpoint, s.fetchedAt));
+      checks.push(mkCheck("locked", "Liquidity", "Likuiditas terkunci", "unknown", established ? establishedUnknownPoints(6) : unavailablePoints(6), 6, "tidak tersedia", "Persentase locked liquidity tidak tersedia (butuh plan Analyst / data pool).", s.endpoint, s.fetchedAt));
     } else {
       const pts = locked > 80 ? 6 : locked >= 50 ? 4 : locked >= 20 ? 2 : 0;
       checks.push(mkCheck("locked", "Liquidity", "Likuiditas terkunci", locked > 80 ? "pass" : locked >= 20 ? "warning" : "fail", pts, 6, `${locked}%`, "Likuiditas terkunci = pemilik pool tidak bisa menariknya seenaknya.", s.endpoint, s.fetchedAt));
@@ -226,16 +324,18 @@ export function scoreToken(input: ScoringInput): ScoringResult {
     }
   }
 
-  // Umur pool + jumlah pool — 4 poin
+  // Umur pool + jumlah pool — 4 poin. v3: umur diukur dari POOL TERTUA
+  // (kapan token ini pertama kali punya pasar), bukan pool terbesar —
+  // pool terbesar bisa baru berumur 1 jam (kasus SOL/USDC 1 Des 2026).
   {
     const s = src("pools");
-    if (poolsList.length === 0 || !topPool?.pool_created_at) {
+    if (poolsList.length === 0 || !oldestPool) {
       checks.push(mkCheck("pool-age", "Liquidity", "Umur & jumlah pool", "unknown", unavailablePoints(4), 4, "tidak tersedia", "Tidak ada data pool.", s.endpoint, s.fetchedAt));
     } else {
-      const ageH = (Date.now() - new Date(topPool.pool_created_at).getTime()) / 3_600_000;
+      const ageH = oldestAgeH!;
       const pts = ageH >= 24 * 7 && poolsList.length > 1 ? 4 : ageH >= 24 ? 3 : 1;
       const status = ageH >= 24 * 7 ? "pass" : ageH >= 24 ? "warning" : "fail";
-      checks.push(mkCheck("pool-age", "Liquidity", "Umur & jumlah pool", status, pts, 4, `${poolsList.length} pool, umur ${ageH < 24 ? `${Math.max(1, Math.round(ageH))} jam` : `${(ageH / 24).toFixed(1)} hari`}`, poolsList.length === 1 ? "Hanya 1 pool — single point of failure." : ageH < 24 ? "Pool berumur < 24 jam — sangat baru." : "Pool sudah berumur.", s.endpoint, s.fetchedAt));
+      checks.push(mkCheck("pool-age", "Liquidity", "Umur & jumlah pool", status, pts, 4, `${poolsList.length} pool, pool tertua umur ${ageH < 24 ? `${Math.max(1, Math.round(ageH))} jam` : `${(ageH / 24).toFixed(1)} hari`}`, poolsList.length === 1 ? "Hanya 1 pool — single point of failure." : ageH < 24 ? "Pool tertua berumur < 24 jam — sangat baru." : "Pool sudah berumur.", s.endpoint, s.fetchedAt));
       if (ageH < 24 && (topPool?.locked_liquidity_percentage ?? null) === 0) {
         redFlags.push({ severity: "critical", label: "Pool < 24 jam + likuiditas 0% terkunci", detail: "Kombinasi klasik rug-pull." });
       }
@@ -301,7 +401,7 @@ export function scoreToken(input: ScoringInput): ScoringResult {
   {
     const s = src("topHolders");
     if (!topHoldersList || topHoldersList.length === 0) {
-      checks.push(mkCheck("trader", "Holders", "Konsentrasi top holder (detail)", "unknown", unavailablePoints(4), 4, "tidak tersedia", "Daftar top holder tidak tersedia di mode ini (butuh Analyst).", s.endpoint, s.fetchedAt));
+      checks.push(mkCheck("trader", "Holders", "Konsentrasi top holder (detail)", "unknown", established ? establishedUnknownPoints(4) : unavailablePoints(4), 4, "tidak tersedia", "Daftar top holder tidak tersedia di mode ini (butuh Analyst).", s.endpoint, s.fetchedAt));
     } else {
       const maxPct = Math.max(...topHoldersList.map((h) => h.percentage ?? 0));
       const pts = maxPct <= 5 ? 4 : maxPct <= 10 ? 3 : maxPct <= 20 ? 1 : 0;
@@ -335,7 +435,7 @@ export function scoreToken(input: ScoringInput): ScoringResult {
     const s = src("ohlcvDay");
     const list = input.ohlcvDay?.data?.attributes?.ohlcv_list ?? null;
     if (!list || list.length < 2) {
-      checks.push(mkCheck("volatility", "Activity", "Volatilitas 7 hari", "unknown", unavailablePoints(7), 7, "tidak tersedia", "Data OHLCV 7 hari tidak tersedia (butuh Analyst).", s.endpoint, s.fetchedAt));
+      checks.push(mkCheck("volatility", "Activity", "Volatilitas 7 hari", "unknown", established ? establishedUnknownPoints(7) : unavailablePoints(7), 7, "tidak tersedia", "Data OHLCV 7 hari tidak tersedia (butuh Analyst).", s.endpoint, s.fetchedAt));
     } else {
       const closes = list.map((c) => c[4]);
       const high = Math.max(...closes);
@@ -351,7 +451,7 @@ export function scoreToken(input: ScoringInput): ScoringResult {
     const s = src("ohlcvHour");
     const list = input.ohlcvHour?.data?.attributes?.ohlcv_list ?? null;
     if (!list || list.length === 0) {
-      checks.push(mkCheck("consistency", "Activity", "Konsistensi perdagangan", "unknown", unavailablePoints(5), 5, "tidak tersedia", "Data OHLCV per jam tidak tersedia (butuh Analyst).", s.endpoint, s.fetchedAt));
+      checks.push(mkCheck("consistency", "Activity", "Konsistensi perdagangan", "unknown", established ? establishedUnknownPoints(5) : unavailablePoints(5), 5, "tidak tersedia", "Data OHLCV per jam tidak tersedia (butuh Analyst).", s.endpoint, s.fetchedAt));
     } else {
       const empty = list.filter((c) => (c[5] ?? 0) === 0).length;
       const emptyPct = (empty / list.length) * 100;
@@ -360,12 +460,23 @@ export function scoreToken(input: ScoringInput): ScoringResult {
     }
   }
 
-  // Red flag gabungan: mint + freeze masih aktif + likuiditas rendah
+  // Red flag gabungan: mint + freeze masih aktif + likuiditas rendah.
+  // v3: memakai otoritas EFEKTIF (RPC ground truth bila ada) — bila RPC
+  // membuktikan otoritas dicabut, flag ini tidak boleh menyala.
   {
-    const mintActive = info?.mint_authority !== null && info?.mint_authority !== undefined;
-    const freezeActive = info?.freeze_authority !== null && info?.freeze_authority !== undefined;
-    if (info && mintActive && freezeActive && liquidityUsd !== null && liquidityUsd < 10_000) {
+    if (mintAuth.state === "active" && freezeAuth.state === "active" && liquidityUsd !== null && liquidityUsd < 10_000) {
       redFlags.push({ severity: "critical", label: "Mint + freeze aktif dengan likuiditas <$10rb", detail: "Pemilik bisa mencetak token dan membekukan holder, likuiditas sangat tipis." });
+    }
+  }
+
+  // Red flag baru (v3): pool tertua < 24 jam + likuiditas <$10rb.
+  // Token yang belum berumur sehari dan likuiditasnya sangat tipis tidak
+  // bisa di-diligence — belum ada track record dan exit liquidity nyaris
+  // nol. Ini yang menahan token pump.fun segar di AVOID setelah koreksi
+  // RPC (otoritasnya memang dicabut, tapi tokennya tetap belum teruji).
+  {
+    if (oldestAgeH !== null && oldestAgeH < 24 && liquidityUsd !== null && liquidityUsd < 10_000) {
+      redFlags.push({ severity: "critical", label: "Pool < 24 jam + likuiditas <$10rb", detail: `Pool tertua baru berumur ${Math.max(1, Math.round(oldestAgeH))} jam dengan likuiditas $${liquidityUsd.toLocaleString("en-US")} — belum ada track record.` });
     }
   }
 
