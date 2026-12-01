@@ -238,3 +238,73 @@ TRUMP `6p6xg…fGiPN` (likuiditas $4jt, bukan low-liq).
 | POPCAT | CAUTION ~64 | RPC +15 saja (bukan established: mcap $27,8jt) |
 | BECKY | AVOID (skor ~45 + red flag baru) | RPC +15, red flag lama cleared, red flag baru menyala |
 | BABY | AVOID ~43 | RPC +15, red flag lama cleared, skor tetap <45 |
+
+## Hasil verifikasi LIVE v3 (2 Des 2026 ~00:52 WIB, setelah push + auto-deploy Vercel)
+
+Push: commit `f12a82b4bea11e1a1ce34dcf6d751af7883c7527` ("v3 calibration: ..."),
+branch main. Sync record diperbarui. Deploy Vercel otomatis terverifikasi
+live: respons `/api/analyze` mengandung field baru `mintAuthorities`
+dengan `status: "ok"` untuk ke-6 token (RPC jalan dari Vercel).
+
+| Token | Pra-v3 | v3 LIVE | Pilar v3 (Sec/Liq/Hold/Act) | Harga | Verdict |
+|---|---|---|---|---|---|
+| SOL | CAUTION 49 | **SAFE 74** | 29/23/7/15 | $73,38 | ✅ Sesuai prediksi (74) |
+| USDC | CAUTION 50 | **SAFE 70** | 21/21/13/15 | $1,0013 | ✅ Sesuai prediksi (70, tepat di ambang) |
+| BONK | AVOID 43 | **CAUTION 58** | 21/16/9/12 | $0,00000219 | ⚠️ DEVIASI dari target (lihat bawah) |
+| POPCAT | CAUTION 49 | **CAUTION 64** | 23/20/9/12 | $0,0285 | ✅ Wajar untuk meme menengah |
+| BECKY | AVOID 30 | **AVOID 44** | 17/9/10/8 | $0,00000213 | ✅ AVOID (skor <45 DAN red flag baru) |
+| BABY | AVOID 28 | **AVOID 43** | 20/10/5/8 | $0,00000171 | ✅ Sesuai prediksi (43) |
+
+Detail per token (live):
+- **SOL**: honeypot unknown + established 5/10, mint/freeze RPC revoked
+  8+7, gt 89,61 → 9/10, pool-age (pool tertua 214,7 hari) 4/4, locked
+  + established 4/6, volatilitas/konsistensi/trader + established 5/7,
+  4/5, 3/4. Top10 60,29% tetap 0/10 (tidak disentuh). Tanpa red flag.
+- **USDC**: mint/freeze aktif (Circle, RPC) + established 4+4, honeypot
+  unknown + established 5/10, gt 79,22 → 8/10, pool-age 4/4, locked 4/6,
+  volatilitas/konsistensi/trader + established 5/7, 4/5, 3/4. Top10
+  38,08% → 6/10. Tanpa red flag. Skor 70 = tepat di ambang SAFE.
+- **BONK**: mint/freeze RPC revoked 8+7 (CoinGecko salah), gt 59,36 →
+  6/10, honeypot unknown TETAP 0/10 (bukan established), locked 3/6,
+  volatilitas/konsistensi/trader 4/7, 3/5, 2/4 (tanpa uplift). Top10
+  40,59% → 3/10, liq $217.690 → 6/10. Tanpa red flag.
+- **POPCAT**: mint/freeze RPC revoked 8+7, gt 84,00 → 8/10, honeypot
+  unknown tetap 0/10 (bukan established: mcap $27,9jt), liq $2,37jt →
+  10/10, pool-age 4/4. Tanpa red flag.
+- **BECKY**: mint/freeze RPC revoked 8+7 (Token-2022, ext
+  metadataPointer + tokenMetadata), gt 21,82 → 2/10, honeypot unknown
+  0/10, liq $1.692,68 → 0/10, pool-age 1 jam → 1/4, vol-liq 1,33x →
+  5/5, activity $2.246 → 1/8. Skor live 44 (bukan 45 seperti fixture —
+  data volume live masuk sehingga activity 1/8 bukan unknown 4/8).
+  Red flag kritis baru menyala: "Pool < 24 jam + likuiditas <$10rb".
+  AVOID lewat skor DAN red flag.
+- **BABY**: mint/freeze RPC revoked 8+7, gt 47,01 → 5/10, honeypot
+  unknown 0/10, liq $2.617,68 → 0/10, pool-age (tertua 1.678,3 hari)
+  4/4, top10 60,51% → 0/10, activity $31,39 → 1/8. Tanpa red flag
+  (red flag lama tidak menyala karena RPC membuktikan otoritas dicabut).
+  AVOID lewat skor 43 <45.
+
+### DEVIASI yang dilaporkan apa adanya: BONK 58 CAUTION (target: AVOID/CAUTION bawah)
+
+BONK naik 43 → 58 HANYA karena koreksi data on-chain: CoinGecko
+melaporkan mint/freeze BONK "masih aktif", tetapi 2 RPC independen +
+RPC live dari Vercel semuanya membuktikan kedua otoritas BONK SUDAH
+dicabut (mintAuthorityOption = 0, freezeAuthorityOption = 0). Memberi
+0 poin untuk otoritas yang tidak ada sama dengan menghukum token
+berdasarkan data yang salah — jadi +15 poin itu kebenaran on-chain,
+bukan pelonggaran rubrik. BONK tetap jauh dari SAFE: honeypot unknown
+0/10, top10 40,6% → 3/10, likuiditas $217rb → 6/10, GT 59,36 → 6/10.
+58 adalah CAUTION tengah — bukan "bawah". Bila parent ingin BONK tetap
+di bawah 55, itu butuh perubahan aturan (mis. penalti top10 lebih keras
+atau ambang CAUTION bawah) — bukan sesuatu yang saya ubah diam-diam di
+v3 ini.
+
+### Sisa v3
+
+- Video demo ≤3 menit + screenshot/GIF (butuh rekam dari live demo
+  yang sekarang sudah ber-data).
+- Form klaim Analyst (tally.so/r/4arjxO, tenggat 12 Des 23:59 UTC) —
+  bila key Analyst tiba, ganti `COINGECKO_API_TYPE` ke `pro` di Vercel;
+  OHLCV/top_holders/holders_chart akan terisi dan skor token established
+  naik lebih jauh (check unknown jadi terukur).
+- Submit track AI Agents target 13 Des 2026.
